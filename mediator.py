@@ -27,17 +27,31 @@ CLAIM_HEADLESS = os.getenv("CLAIM_HEADLESS", "0") == "1"  # headed locally so yo
 LOGIN_TIMEOUT_MS = 120_000  # time allowed for login to finish (covers manual OTP/CAPTCHA)
 
 # ---------------------------------------------------------------------------
-# PLACEHOLDER SELECTORS for the claim form - fill from form_fields.json
+# Selectors for the eBridge2 "NEW WARRANTY REGISTRATION" wizard (from form_fields.json + live probe).
+# ">> visible=true" skips the hidden copies of the same control that live in other wizard steps.
 # ---------------------------------------------------------------------------
+V = " >> visible=true"
 SEL = {
-    "nav_warranty_claim": "TODO_WARRANTY_CLAIM_MENU_LINK",
-    "customer_name": "TODO_CUSTOMER_NAME_INPUT",
-    "invoice_no": "TODO_INVOICE_NO_INPUT",
-    "serial_no": "TODO_TYRE_SERIAL_NO_INPUT",
-    "purchase_date": "TODO_PURCHASE_DATE_INPUT",
-    "invoice_file": "TODO_INVOICE_FILE_INPUT",   # input[type=file]
-    "submit": "TODO_SUBMIT_BUTTON",
+    "nav_warranty_claim": "a:has-text('WARRANTY')" + V,                       # home page menu link
+    "new_registration": "button:has-text('NEW WARRANTY REGISTRATION')" + V,   # opens the wizard
+    # step 1 - customer. NB: the landing page has its own mobile search box, so use the LAST visible one.
+    "mobile": 'input[formcontrolname="mobileNumber"]' + V,
+    "first_name": 'input[formcontrolname="firstName"]' + V,
+    "last_name": 'input[formcontrolname="lastName"]' + V,
+    # later steps (only visible once the wizard reaches them)
+    "vehicle_reg": 'input[formcontrolname="vehicleRegNo"]' + V,
+    "tyre_size": 'input[formcontrolname="tyreSize"]' + V,
+    "pattern": 'input[formcontrolname="pattern"]' + V,
+    "serial_no": 'input[formcontrolname="dotSerialNumber"]' + V,
+    "purchase_date": 'input[formcontrolname="dateOfRegn"]' + V,
+    # No <input type=file> exists in form_fields.json; the attach step reports if none is found.
+    "invoice_file": "input[type='file']",
+    "next": "button:has-text('NEXT'):not([disabled])" + V,   # enabled NEXT only
+    "spinner": ".ngx-spinner-overlay",
+    "submit": "button:has-text('SUBMIT')" + V,   # final submit - highlighted only, NEVER clicked
 }
+DATE_FORMAT = "%d/%m/%Y"  # format typed into dateOfRegn (portal format unverified; adjust if rejected)
+MAX_NEXT_CLICKS = 4
 SELECTORS_CONFIGURED = not any(v.startswith("TODO_") for v in SEL.values())
 
 app = FastAPI(title="Bridgestone eBridge2 Mediator")
@@ -152,7 +166,7 @@ async def do_login(browser, entity_no: str, user_type: str, password: str) -> di
                 "message": err or "Still on login page (wrong credentials, OTP or CAPTCHA required?).",
             }
 
-        await page.wait_for_load_state("networkidle")
+        await page.wait_for_timeout(2000)  # portal keeps polling, so networkidle never fires
         await context.storage_state(path=str(AUTH_FILE))
         return {"status": "SUCCESS", "url": page.url, "message": "Logged in; session saved."}
     except Exception as e:
@@ -177,7 +191,7 @@ async def login(
 
 
 load_dotenv(BASE / ".env")
-FIELDS = ("customer_name", "invoice_no", "tyre_serial_no", "purchase_date", "phone", "tyre_size", "pattern")
+FIELDS = ("customer_name", "invoice_no", "tyre_serial_no", "purchase_date", "phone", "tyre_size", "pattern", "vehicle_reg")
 
 
 PDF_EXT = {".pdf"}
@@ -309,18 +323,21 @@ def parse_fields(text: str) -> dict:
 
     # ---- invoice no + date: the row under "Invoice No. ... Dated"
     invoice_no, date = None, None
-    row = lines_after(text, r"^Invoice No\.", 1)
-    if row:
-        cands = re.findall(INVOICE_NO_RE, row[0])
-        invoice_no = cands[0] if cands else None
-        dates = re.findall(DATE_RE, row[0])
-        date = dates[-1] if dates else None
+    for row in lines_after(text, r"(?<!Tax )\bInvoice No\.", 4):  # header may sit mid-line; value can be a few lines down
+        cands = re.findall(INVOICE_NO_RE, row)
+        if cands:
+            invoice_no = cands[0]
+            dates = re.findall(DATE_RE, row)
+            date = dates[-1] if dates else None
+            break
     if not invoice_no:
         invoice_no = first([
             rf"Tax[ \t]*Invoice[ \t]*[\-:][ \t]*([A-Z0-9][A-Z0-9/\-]{{2,}})",
             rf"(?:Tax[ \t]*)?Invoice[ \t]*(?:No\.?|Number|Num){sep}([A-Z0-9][A-Z0-9/\-]{{2,}})",
             rf"Bill[ \t]*(?:No\.?|Number){sep}([A-Z0-9][A-Z0-9/\-]{{2,}})",
         ], text)
+        if invoice_no and re.fullmatch(r"(?i)dated?|e-?way|no", invoice_no):
+            invoice_no = None
     if not date:
         date = first([
             rf"(?:Purchase|Invoice|Bill)[ \t]*Date{sep}{DATE_RE}",
@@ -361,6 +378,7 @@ def parse_fields(text: str) -> dict:
         "phone": phone or None,
         "tyre_size": tyre_size or None,
         "pattern": pattern or None,
+        "vehicle_reg": first([r"\b([A-Z]{2}[ -]?\d{1,2}[ -]?[A-Z]{1,3}[ -]?\d{4})\b"], text, 0),
     }
 
 
@@ -417,6 +435,28 @@ async def close_review_browser():
     _review_pw = _review_browser = None
 
 
+DISCOVER_JS = """() => {
+  const txt = s => (s || '').replace(/\\s+/g, ' ').trim();
+  const vis = e => { const r = e.getBoundingClientRect(), c = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && c.display !== 'none' && c.visibility !== 'hidden'; };
+  const lab = e => { const g = e.closest('.form-group, .mat-form-field, .col, [class*="col-"], div');
+    const l = g && g.querySelector('label'); return l ? txt(l.innerText) : ''; };
+  const out = [];
+  document.querySelectorAll('input, select, textarea, ng-select, button, [role=combobox]').forEach(e => {
+    if (!vis(e)) return;
+    const tag = e.tagName.toLowerCase(), type = e.getAttribute('type');
+    if (tag === 'input' && e.closest('ng-select')) return;     // inner search box of an ng-select
+    const o = { tag, type, label: lab(e), formcontrolname: e.getAttribute('formcontrolname'), id: e.id || null,
+                placeholder: e.getAttribute('placeholder') || (tag === 'ng-select' ? e.getAttribute('placeholder') : null),
+                text: txt(e.innerText || e.value).slice(0, 60), disabled: !!e.disabled, required: !!e.required || /\\*/.test(lab(e)) };
+    if (tag === 'select') o.options = [...e.options].map(x => txt(x.text));
+    if (type === 'file') o.kind = 'FILE_UPLOAD';
+    out.push(o);
+  });
+  return out;
+}"""
+
+
 def is_todo(sel: str) -> bool:
     return sel.startswith("TODO_")
 
@@ -433,10 +473,11 @@ async def submit(
     steps: list[str] = []
     log = steps.append
     filled: dict = {}
+    wizard: list = []  # controls discovered on each wizard step
     needs_selector: list[str] = []
     failed: dict = {}
     result = lambda status, **kw: {"status": status, "steps": steps, "filled": filled,
-                                   "needs_manual_selectors": needs_selector, "failed": failed, **kw}
+                                   "needs_manual_selectors": needs_selector, "failed": failed, "wizard_steps": wizard, **kw}
 
     tmp_dir = tempfile.mkdtemp(prefix="warranty_")
     try:
@@ -452,6 +493,7 @@ async def submit(
         data = {
             "customer_name": ex["customer_name"], "invoice_no": ex["invoice_no"],
             "serial_no": ex["tyre_serial_no"], "purchase_date": ex["purchase_date"],
+            "phone": ex["phone"], "tyre_size": ex["tyre_size"], "pattern": ex["pattern"], "vehicle_reg": ex["vehicle_reg"],
         }
         for k, v in data.items():
             log(f"Extracted {k}: {v if v else 'NOT FOUND'}")
@@ -469,7 +511,8 @@ async def submit(
                         else await browser.new_context()
                     pg = await ctx.new_page()
                     pg.set_default_timeout(20_000)
-                    await pg.goto(PORTAL_URL, wait_until="networkidle")
+                    await pg.goto(PORTAL_URL, wait_until="domcontentloaded")
+                    await pg.wait_for_timeout(3000)
                     ok = AUTH_FILE.exists() and not on_login_page(pg) \
                         and await pg.locator("input[type=password]").count() == 0
                     return ctx, pg, ok
@@ -494,64 +537,143 @@ async def submit(
                 keep_open = not CLAIM_HEADLESS
                 log("Session OK.")
 
-                # 2. Navigate to the Warranty Claim form
-                if is_todo(SEL["nav_warranty_claim"]):
-                    needs_selector.append("nav_warranty_claim")
-                    log("Cannot open Warranty Claim form: nav_warranty_claim selector not configured. "
-                        "Browser left on the portal home - navigate manually.")
-                    return result("PARTIAL", message="Navigation selector missing.", extracted=extracted)
-                await page.click(SEL["nav_warranty_claim"])
-                await page.wait_for_load_state("networkidle")
+                # 2. Home page -> WARRANTY -> NEW WARRANTY REGISTRATION
+                try:
+                    await page.locator(SEL["nav_warranty_claim"]).first.click()
+                    await page.wait_for_url("**/warranty**")
+                    await page.locator(SEL["new_registration"]).first.click()
+                    await page.locator(SEL["first_name"]).first.wait_for(state="visible")
+                except Exception as e:
+                    log(f"Could not open the registration form: {str(e).splitlines()[0]}. Open it manually.")
+                    return result("PARTIAL", message="Could not open NEW WARRANTY REGISTRATION.", extracted=extracted)
                 if on_login_page(page):
                     return result("AUTH_EXPIRED", message="Session expired.", extracted=extracted)
-                log("Warranty Claim form opened.")
+                log("NEW WARRANTY REGISTRATION form opened.")
 
-                # 3. Fill every configured field
-                async def step(key: str, value):
-                    sel = SEL[key]
-                    if is_todo(sel):
-                        needs_selector.append(key)
-                        log(f"SKIP {key}: selector not configured")
-                    elif not value:
-                        failed[key] = "no value extracted from invoice"
-                        log(f"SKIP {key}: no value extracted from invoice - fill manually on screen")
-                    else:
+                # 3. Fill whatever the current wizard step shows, click NEXT, repeat.
+                name_parts = (data["customer_name"] or "").split(None, 1)
+                date_txt = None
+                if data["purchase_date"]:
+                    from datetime import datetime
+                    date_txt = datetime.strptime(data["purchase_date"], "%Y-%m-%d").strftime(DATE_FORMAT)
+                plan = [  # (key, selector, value, use last visible match?)
+                    ("mobile", SEL["mobile"], data["phone"], True),
+                    ("first_name", SEL["first_name"], name_parts[0] if name_parts else None, False),
+                    ("last_name", SEL["last_name"], name_parts[1] if len(name_parts) > 1 else None, False),
+                    ("vehicle_reg", SEL["vehicle_reg"], data["vehicle_reg"], False),
+                    ("tyre_size", SEL["tyre_size"], data["tyre_size"], False),
+                    ("pattern", SEL["pattern"], data["pattern"], False),
+                    ("serial_no", SEL["serial_no"], data["serial_no"], False),
+                    ("purchase_date", SEL["purchase_date"], date_txt, False),
+                ]
+                done: set = set()
+
+                async def fill_visible_fields():
+                    for key, sel, value, last in plan:
+                        if key in done:
+                            continue
+                        loc = page.locator(sel)
+                        if await loc.count() == 0:
+                            continue  # belongs to a later wizard step
+                        done.add(key)
+                        if not value:
+                            failed[key] = "no value extracted from invoice"
+                            log(f"SKIP {key}: no value extracted from invoice - fill manually on screen")
+                            continue
                         try:
-                            await page.fill(sel, value)
+                            target = loc.last if last else loc.first
+                            if key in ("first_name", "last_name"):
+                                current = (await target.input_value()).strip()
+                                if current:  # portal auto-filled an existing customer: don't overwrite it
+                                    log(f"KEPT {key} = {current} (portal already has this customer; invoice says: {value})")
+                                    continue
+                            await target.fill(value)
                             filled[key] = value
                             log(f"Filled {key} = {value}")
+                            if key == "mobile":
+                                await target.press("Tab")  # blur triggers the portal's customer lookup
+                                await settle(appear_wait_ms=6000)
+                                log("Customer lookup finished")
                         except Exception as e:
                             failed[key] = str(e).splitlines()[0]
                             log(f"FAILED {key}: {failed[key]}")
 
-                for key in ("customer_name", "invoice_no", "serial_no", "purchase_date"):
-                    await step(key, data[key])
+                SPIN_JS = """() => [...document.querySelectorAll('.ngx-spinner-overlay')].some(e => {
+                    const r = e.getBoundingClientRect(), c = getComputedStyle(e);
+                    return r.width > 0 && r.height > 0 && c.display !== 'none' && c.visibility !== 'hidden';
+                })"""
 
-                if is_todo(SEL["invoice_file"]):
-                    needs_selector.append("invoice_file")
-                    log("SKIP invoice_file: selector not configured")
+                async def settle(appear_wait_ms: int = 0):
+                    """Wait for the portal's loading overlay (optionally waiting for it to appear first) to clear."""
+                    if appear_wait_ms:
+                        try:
+                            await page.wait_for_function(f"({SPIN_JS})()", timeout=appear_wait_ms)
+                        except Exception:
+                            pass  # it may never appear
+                    try:
+                        await page.wait_for_function(f"() => !({SPIN_JS})()", timeout=15_000)
+                    except Exception:
+                        pass
+                    await page.wait_for_timeout(700)
+
+                async def snapshot(label: str):
+                    try:
+                        controls = await page.evaluate(DISCOVER_JS)
+                    except Exception as e:
+                        controls = [{"error": str(e).splitlines()[0]}]
+                    wizard.append({"step": label, "controls": controls})
+                    log(f"[{label}] {len(controls)} visible controls recorded")
+
+                await fill_visible_fields()
+                await settle()
+                await snapshot('step 1 (customer)')
+                for _ in range(MAX_NEXT_CLICKS):
+                    nxt = page.locator(SEL["next"])
+                    try:
+                        await nxt.first.wait_for(state="visible", timeout=6000)
+                    except Exception:
+                        log("NEXT is still disabled - this step needs manual input")
+                        break
+                    try:
+                        # only NEXT is ever clicked - never Confirm/Yes/OK/SUBMIT
+                        await nxt.first.click(timeout=8000)
+                    except Exception as e:
+                        log(f"NEXT click problem: {str(e).splitlines()[0]}")
+                        break
+                    log("Clicked NEXT")
+                    await settle()
+                    before = len(done)
+                    await fill_visible_fields()
+                    await snapshot(f"after NEXT #{len(wizard)}")
+                    if len(done) == before:
+                        break                        # nothing new to fill: the step needs manual input
+
+                for key, *_ in plan:
+                    if key not in done:
+                        needs_selector.append(key)
+                        log(f"NOT REACHED {key}: field not visible - complete the earlier steps manually, then fill it")
+
+                # 4. Invoice file (the portal form has no <input type=file> in form_fields.json)
+                if await page.locator(SEL["invoice_file"]).count() == 0:
+                    failed["invoice_file"] = "no file-upload input on the visible form"
+                    log("SKIP invoice_file: no file-upload input found on the form")
                 else:
                     try:
-                        await page.set_input_files(SEL["invoice_file"], tmp_path)
+                        await page.locator(SEL["invoice_file"]).first.set_input_files(tmp_path)
                         filled["invoice_file"] = invoice_file.filename
                         log(f"Attached invoice file {invoice_file.filename}")
                     except Exception as e:
                         failed["invoice_file"] = str(e).splitlines()[0]
                         log(f"FAILED invoice_file: {failed['invoice_file']}")
 
-                # 4. Stop at the Submit button - never click it
-                if is_todo(SEL["submit"]):
-                    needs_selector.append("submit")
-                    log("Submit selector not configured; review the form and submit manually.")
+                # 5. Final SUBMIT: highlight only
+                sub = page.locator(SEL["submit"])
+                if await sub.count():
+                    await sub.first.scroll_into_view_if_needed()
+                    await sub.first.evaluate("e => { e.style.outline = '3px solid #6366f1'; }")
+                    log("STOPPED before SUBMIT (button highlighted). Review the form and click it yourself.")
                 else:
-                    try:
-                        btn = page.locator(SEL["submit"]).first
-                        await btn.scroll_into_view_if_needed()
-                        await btn.evaluate("e => { e.style.outline = '3px solid #6366f1'; }")
-                        log("STOPPED before Submit (button highlighted). Review the form and click Submit yourself.")
-                    except Exception as e:
-                        failed["submit"] = str(e).splitlines()[0]
-                        log(f"Could not locate Submit button: {failed['submit']}")
+                    log("STOPPED: the final SUBMIT button is not on screen yet - continue the wizard manually.")
 
                 complete = not (needs_selector or failed)
                 if not CLAIM_HEADLESS:
