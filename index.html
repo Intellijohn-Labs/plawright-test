@@ -89,14 +89,14 @@
   </section>
 
   <!-- Section 2 -->
-  <section class="card locked" id="claimCard">
+  <section class="card" id="claimCard">
     <h2>2 · Warranty Claim <span class="pill" id="selPill"><span class="dot"></span><span id="selText">—</span></span></h2>
     <form id="claimForm">
       <label>Invoice PDF / Image</label>
       <input id="invoiceFile" name="invoice_file" type="file" accept=".pdf,image/*" required>
       <button class="btn" id="claimBtn"><span class="spin"></span><span class="lbl">Run Warranty Automation</span></button>
       <div style="font-size:.78rem;color:var(--muted);margin-top:.7rem">
-        Details are read from the invoice automatically. A browser window opens, fills the claim form and stops before Submit so you can review it.
+        No active session? Fill the password in card 1 and it will log in automatically. Details are read from the invoice automatically. A browser window opens, fills the claim form and stops before Submit so you can review it.
       </div>
     </form>
     <div class="result" id="result">
@@ -145,7 +145,6 @@ async function refreshHealth() {
     const h = await (await fetch(API + "/api/health")).json();
     if (h.auth_file_exists) setPill($("sessionPill"), $("sessionText"), "ok", "Session active");
     else setPill($("sessionPill"), $("sessionText"), "bad", "No session");
-    $("claimCard").classList.toggle("locked", !h.auth_file_exists);
     h.selectors_configured ? setPill($("selPill"), $("selText"), "ok", "Selectors ready")
                            : setPill($("selPill"), $("selText"), "warn", "Selectors not configured");
     return h;
