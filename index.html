@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>eBridge2 Mediator</title>
+<style>
+  :root {
+    --bg1: #0f172a; --bg2: #1e1b4b; --card: rgba(255,255,255,.07); --border: rgba(255,255,255,.14);
+    --text: #e8ecf5; --muted: #98a2b8; --input: rgba(255,255,255,.06); --accent: #6366f1; --accent2: #8b5cf6;
+    --ok: #34d399; --bad: #f87171; --warn: #fbbf24; --log: rgba(0,0,0,.35);
+  }
+  [data-theme="light"] {
+    --bg1: #e0e7ff; --bg2: #fce7f3; --card: rgba(255,255,255,.65); --border: rgba(15,23,42,.1);
+    --text: #0f172a; --muted: #5b6478; --input: rgba(255,255,255,.8); --log: rgba(15,23,42,.06);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; font-family: system-ui, -apple-system, Segoe UI, sans-serif; color: var(--text);
+    background: radial-gradient(circle at 15% 10%, var(--bg2), transparent 50%), linear-gradient(135deg, var(--bg1), var(--bg2));
+    background-attachment: fixed;
+  }
+  header { display: flex; justify-content: space-between; align-items: center; max-width: 1100px; margin: 0 auto; padding: 1.5rem 1.25rem 0; }
+  h1 { margin: 0; font-size: 1.3rem; letter-spacing: .2px; }
+  h2 { margin: 0 0 1rem; font-size: 1rem; display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
+  main { max-width: 1100px; margin: 0 auto; padding: 1.25rem; display: grid; gap: 1.25rem; grid-template-columns: 1fr 1fr; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 1.4rem;
+          backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); box-shadow: 0 8px 30px rgba(0,0,0,.18); }
+  .card.full { grid-column: 1 / -1; }
+  .card.locked { opacity: .5; pointer-events: none; filter: grayscale(.4); }
+  label { display: block; margin-top: .9rem; font-size: .78rem; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+  input, select { width: 100%; margin-top: .35rem; padding: .65rem .8rem; border-radius: 10px; border: 1px solid var(--border);
+                  background: var(--input); color: var(--text); font: inherit; outline: none; }
+  select option { color: #111; }
+  input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(99,102,241,.25); }
+  .pw { position: relative; } .pw button { position: absolute; right: .4rem; top: .55rem; background: none; border: 0; color: var(--muted);
+        cursor: pointer; font-size: .8rem; padding: .3rem .5rem; width: auto; margin: 0; }
+  .btn { margin-top: 1.3rem; width: 100%; padding: .8rem; border: 0; border-radius: 10px; font: inherit; font-weight: 600; color: #fff; cursor: pointer;
+         background: linear-gradient(135deg, var(--accent), var(--accent2)); display: flex; justify-content: center; align-items: center; gap: .6rem; }
+  .btn:disabled { opacity: .6; cursor: wait; }
+  .ghostbtn { background: var(--input); border: 1px solid var(--border); color: var(--text); margin-top: .8rem; }
+  .ghostbtn .spin { border-color: var(--border); border-top-color: var(--accent); }
+  .filled { border-color: var(--ok) !important; }
+  .ghost { background: var(--input); border: 1px solid var(--border); color: var(--text); border-radius: 999px; padding: .4rem .8rem; cursor: pointer; font-size: .8rem; }
+  .pill { font-size: .72rem; padding: .25rem .65rem; border-radius: 999px; border: 1px solid var(--border); display: inline-flex; align-items: center; gap: .4rem; font-weight: 600; }
+  .dot { width: .5rem; height: .5rem; border-radius: 50%; background: var(--muted); }
+  .pill.ok .dot { background: var(--ok); } .pill.ok { color: var(--ok); }
+  .pill.bad .dot { background: var(--bad); } .pill.bad { color: var(--bad); }
+  .pill.warn .dot { background: var(--warn); } .pill.warn { color: var(--warn); }
+  .spin { width: 1rem; height: 1rem; border: 2px solid rgba(255,255,255,.4); border-top-color: #fff; border-radius: 50%; animation: s .7s linear infinite; display: none; }
+  .loading .spin { display: inline-block; } @keyframes s { to { transform: rotate(360deg); } }
+  .result { margin-top: 1rem; padding: 1rem; border-radius: 12px; border: 1px solid var(--border); background: var(--log); display: none; }
+  .result .ref { font-size: 1.5rem; font-weight: 700; color: var(--ok); word-break: break-all; }
+  pre { margin: .5rem 0 0; white-space: pre-wrap; word-break: break-word; font-size: .78rem; color: var(--muted); }
+  #log { max-height: 240px; overflow: auto; font: .78rem ui-monospace, Menlo, monospace; background: var(--log); border-radius: 10px; padding: .8rem; }
+  #log div { padding: .15rem 0; } .t { color: var(--muted); margin-right: .5rem; }
+  .info { color: var(--text); } .success { color: var(--ok); } .error { color: var(--bad); } .warn { color: var(--warn); }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>eBridge2 Mediator</h1>
+  <button class="ghost" id="theme">Toggle theme</button>
+</header>
+
+<main>
+  <!-- Section 1 -->
+  <section class="card" id="loginCard">
+    <h2>1 · Portal Login <span class="pill" id="sessionPill"><span class="dot"></span><span id="sessionText">Checking…</span></span></h2>
+    <form id="loginForm" autocomplete="off">
+      <label for="entity">Entity Number</label>
+      <input id="entity" name="entity_no" placeholder="e.g. 10000837" required>
+
+      <label for="utype">User Type</label>
+      <select id="utype" name="user_type">
+        <option>Owner / 10000837</option>
+        <option>Sub_Dealer / 10000837-1</option>
+        <option>Sub_Dealer / 10000837-2</option>
+        <option>Sub_Dealer / 10000837-3</option>
+        <option>Sub_Dealer / 10000837-4</option>
+        <option>Sub_Dealer / 10000837-5</option>
+      </select>
+
+      <label for="password">Password</label>
+      <div class="pw">
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button type="button" id="togglePw">Show</button>
+      </div>
+
+      <button class="btn" id="loginBtn"><span class="spin"></span><span class="lbl">Login via Playwright</span></button>
+    </form>
+  </section>
+
+  <!-- Section 2 -->
+  <section class="card locked" id="claimCard">
+    <h2>2 · Warranty Claim <span class="pill" id="selPill"><span class="dot"></span><span id="selText">—</span></span></h2>
+    <form id="claimForm">
+      <label>Invoice PDF / Image</label><input id="invoiceFile" name="invoice_file" type="file" accept=".pdf,image/*" required>
+      <button type="button" class="btn ghostbtn" id="extractBtn"><span class="spin"></span><span class="lbl">Extract Details &amp; Preview</span></button>
+      <div id="extractNote" style="font-size:.78rem;color:var(--muted);margin-top:.6rem"></div>
+      <label>Customer Name</label><input name="customer_name" placeholder="Auto-filled from invoice" required>
+      <label>Invoice No</label><input name="invoice_no" placeholder="Auto-filled from invoice" required>
+      <label>Tyre Serial No</label><input name="serial_no" placeholder="Auto-filled from invoice" required>
+      <label>Purchase Date</label><input name="purchase_date" type="date" required>
+      <button class="btn" id="claimBtn"><span class="spin"></span><span class="lbl">Submit Warranty Claim</span></button>
+    </form>
+    <div class="result" id="result">
+      <div id="resultHead" style="font-size:.78rem;color:var(--muted)"></div>
+      <div class="ref" id="resultRef"></div>
+      <pre id="resultJson"></pre>
+    </div>
+  </section>
+
+  <!-- Log -->
+  <section class="card full">
+    <h2>Live Status Log <button class="ghost" id="clearLog">Clear</button></h2>
+    <div id="log"></div>
+  </section>
+</main>
+
+<script>
+const API = location.protocol === "file:" ? "http://localhost:8000" : "";
+const $ = id => document.getElementById(id);
+
+// theme
+const root = document.documentElement;
+root.dataset.theme = localStorage.getItem("theme") || "dark";
+$("theme").onclick = () => { root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark"; localStorage.setItem("theme", root.dataset.theme); };
+
+// log
+function log(msg, cls = "info") {
+  const d = document.createElement("div");
+  d.className = cls;
+  d.innerHTML = `<span class="t">${new Date().toLocaleTimeString()}</span>`;
+  d.append(msg);
+  $("log").append(d); $("log").scrollTop = 1e9;
+}
+$("clearLog").onclick = () => $("log").innerHTML = "";
+
+function busy(btn, on, text) {
+  btn.disabled = on; btn.classList.toggle("loading", on);
+  btn.querySelector(".lbl").textContent = on ? text : btn.dataset.label;
+}
+document.querySelectorAll(".btn").forEach(b => b.dataset.label = b.querySelector(".lbl").textContent);
+
+function setPill(el, textEl, cls, text) { el.className = "pill " + cls; textEl.textContent = text; }
+
+// session / health
+async function refreshHealth() {
+  try {
+    const h = await (await fetch(API + "/api/health")).json();
+    if (h.auth_file_exists) setPill($("sessionPill"), $("sessionText"), "ok", "Session active");
+    else setPill($("sessionPill"), $("sessionText"), "bad", "No session");
+    $("claimCard").classList.toggle("locked", !h.auth_file_exists);
+    h.selectors_configured ? setPill($("selPill"), $("selText"), "ok", "Selectors ready")
+                           : setPill($("selPill"), $("selText"), "warn", "Selectors not configured");
+    return h;
+  } catch {
+    setPill($("sessionPill"), $("sessionText"), "bad", "Server unreachable");
+    log("Cannot reach mediator server", "error");
+  }
+}
+
+$("togglePw").onclick = () => {
+  const p = $("password"), show = p.type === "password";
+  p.type = show ? "text" : "password"; $("togglePw").textContent = show ? "Hide" : "Show";
+};
+
+// login
+$("loginForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  busy($("loginBtn"), true, "Logging in…");
+  log(`Login started for ${$("entity").value} as "${$("utype").value}" (a browser window may open; complete any OTP/CAPTCHA there)`);
+  try {
+    const fd = new FormData(e.target);
+    const r = await (await fetch(API + "/api/login", { method: "POST", body: fd })).json();
+    log(`Login ${r.status}: ${r.message}${r.url ? " [" + r.url + "]" : ""}`, r.status === "SUCCESS" ? "success" : "error");
+    if (r.status === "SUCCESS") $("password").value = "";
+  } catch (err) { log("Login request failed: " + err, "error"); }
+  busy($("loginBtn"), false);
+  refreshHealth();
+});
+
+// extract
+const FIELD_MAP = { customer_name: "customer_name", invoice_no: "invoice_no", tyre_serial_no: "serial_no", purchase_date: "purchase_date" };
+async function extractInvoice() {
+  const file = $("invoiceFile").files[0];
+  if (!file) { $("extractNote").textContent = "Choose an invoice first."; return; }
+  busy($("extractBtn"), true, "Reading invoice…");
+  $("extractNote").textContent = "";
+  log(`Extracting details from ${file.name}…`);
+  try {
+    const fd = new FormData(); fd.append("invoice_file", file);
+    const r = await (await fetch(API + "/api/warranty/extract", { method: "POST", body: fd })).json();
+    if (r.status !== "SUCCESS") {
+      log("Extraction failed: " + r.message, "error");
+      $("extractNote").textContent = r.message;
+    } else {
+      for (const [k, name] of Object.entries(FIELD_MAP)) {
+        const el = document.querySelector(`#claimForm [name=${name}]`);
+        el.value = r[k] || "";
+        el.classList.toggle("filled", !!r[k]);
+      }
+      const miss = r.missing || [];
+      log(miss.length ? `Extracted; not found: ${miss.join(", ")}` : "Extracted all fields", miss.length ? "warn" : "success");
+      $("extractNote").textContent = miss.length ? `Not found on invoice: ${miss.join(", ")}. Please fill in manually.` : "Review the details below, edit if needed.";
+    }
+  } catch (err) { log("Extract request failed: " + err, "error"); }
+  busy($("extractBtn"), false);
+}
+$("extractBtn").onclick = extractInvoice;
+$("invoiceFile").addEventListener("change", () => { if ($("invoiceFile").files[0]) extractInvoice(); });
+
+// claim
+$("claimForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  busy($("claimBtn"), true, "Playwright is running…");
+  $("result").style.display = "none";
+  log("Submitting warranty claim…");
+  try {
+    const r = await (await fetch(API + "/api/warranty/submit", { method: "POST", body: new FormData(e.target) })).json();
+    const ok = r.status === "SUCCESS";
+    log(`Claim ${r.status}${r.claim_ref ? ": " + r.claim_ref : ""}${r.message ? " – " + r.message : ""}`,
+        ok ? "success" : r.status === "AUTH_EXPIRED" || r.status === "NOT_CONFIGURED" ? "warn" : "error");
+    $("resultHead").textContent = ok ? "Claim Reference Number" : "Status: " + r.status;
+    $("resultRef").textContent = ok ? r.claim_ref : "";
+    $("resultJson").textContent = JSON.stringify(r, null, 2);
+    $("result").style.display = "block";
+    if (r.status === "AUTH_EXPIRED") refreshHealth();
+  } catch (err) { log("Claim request failed: " + err, "error"); }
+  busy($("claimBtn"), false);
+});
+
+refreshHealth().then(h => h && log("Server connected", "success"));
+</script>
+</body>
+</html>

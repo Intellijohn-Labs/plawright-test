@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+bridgestone_auth.json
+form_fields.json
+.DS_Store
+.git
