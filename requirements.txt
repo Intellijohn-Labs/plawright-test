@@ -3,4 +3,6 @@ uvicorn
 playwright
 python-dotenv
 python-multipart
-anthropic
+pdfplumber
+Pillow
+pytesseract
