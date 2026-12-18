@@ -116,6 +116,14 @@
 const API = location.protocol === "file:" ? "http://localhost:8000" : "";
 const $ = id => document.getElementById(id);
 
+// fetch that never throws on non-JSON replies (e.g. "Internal Server Error" from a proxy or crash)
+async function api(path, opts) {
+  const res = await fetch(API + path, opts);
+  const text = await res.text();
+  try { return JSON.parse(text); }
+  catch { return { status: "ERROR", message: `HTTP ${res.status} ${res.statusText}: ${text.trim().slice(0, 200) || "(empty response)"}` }; }
+}
+
 // theme
 const root = document.documentElement;
 root.dataset.theme = localStorage.getItem("theme") || "dark";
@@ -142,7 +150,8 @@ function setPill(el, textEl, cls, text) { el.className = "pill " + cls; textEl.t
 // session / health
 async function refreshHealth() {
   try {
-    const h = await (await fetch(API + "/api/health")).json();
+    const h = await api("/api/health");
+    if (h.status === "ERROR") throw new Error(h.message);
     if (h.auth_file_exists) setPill($("sessionPill"), $("sessionText"), "ok", "Session active");
     else setPill($("sessionPill"), $("sessionText"), "bad", "No session");
     h.selectors_configured ? setPill($("selPill"), $("selText"), "ok", "Selectors ready")
@@ -166,7 +175,7 @@ $("loginForm").addEventListener("submit", async e => {
   log(`Login started for ${$("entity").value} as "${$("utype").value}" (a browser window may open; complete any OTP/CAPTCHA there)`);
   try {
     const fd = new FormData(e.target);
-    const r = await (await fetch(API + "/api/login", { method: "POST", body: fd })).json();
+    const r = await api("/api/login", { method: "POST", body: fd });
     log(`Login ${r.status}: ${r.message}${r.url ? " [" + r.url + "]" : ""}`, r.status === "SUCCESS" ? "success" : "error");
     if (r.status === "SUCCESS") $("password").value = "";
   } catch (err) { log("Login request failed: " + err, "error"); }
@@ -187,7 +196,7 @@ $("claimForm").addEventListener("submit", async e => {
   }
   log(`Starting warranty automation for ${$("invoiceFile").files[0].name}…`);
   try {
-    const r = await (await fetch(API + "/api/warranty/submit", { method: "POST", body: fd })).json();
+    const r = await api("/api/warranty/submit", { method: "POST", body: fd });
     (r.steps || []).forEach(t => log(t, /^(FAILED|ERROR|Extraction failed)/.test(t) ? "error" : /^(SKIP|Session|Cannot|Could not)/.test(t) ? "warn" : /^(Filled|Attached|STOPPED|Extracted)/.test(t) ? "success" : "info"));
     const cls = { READY_FOR_REVIEW: "success", PARTIAL: "warn" }[r.status] || "error";
     log(`Result: ${r.status}${r.message ? " – " + r.message : ""}`, cls);

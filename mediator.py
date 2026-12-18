@@ -1,4 +1,6 @@
 import asyncio
+import functools
+import logging
 import os
 import re
 import shutil
@@ -9,7 +11,7 @@ from typing import Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from playwright.async_api import Page, TimeoutError as PWTimeout, async_playwright
 
 BASE = Path(__file__).parent
@@ -53,6 +55,21 @@ SEL = {
 DATE_FORMAT = "%d/%m/%Y"  # format typed into dateOfRegn (portal format unverified; adjust if rejected)
 MAX_NEXT_CLICKS = 4
 SELECTORS_CONFIGURED = not any(v.startswith("TODO_") for v in SEL.values())
+
+logger = logging.getLogger("mediator")
+
+
+def json_errors(fn):
+    """Log the full traceback and always answer with JSON {"status": "ERROR", "message": ...} (HTTP 500)."""
+    @functools.wraps(fn)  # keeps the signature so FastAPI still parses the form/file params
+    async def wrapper(*args, **kwargs):
+        try:
+            return await fn(*args, **kwargs)
+        except Exception as e:
+            logger.exception("Unhandled error in %s", fn.__name__)
+            return JSONResponse(status_code=500, content={"status": "ERROR", "message": str(e) or type(e).__name__})
+    return wrapper
+
 
 app = FastAPI(title="Bridgestone eBridge2 Mediator")
 app.add_middleware(
@@ -462,6 +479,7 @@ def is_todo(sel: str) -> bool:
 
 
 @app.post("/api/warranty/submit")
+@json_errors
 async def submit(
     invoice_file: UploadFile = File(...),
     entity_no: Optional[str] = Form(None),   # optional: only used if the saved session has expired
