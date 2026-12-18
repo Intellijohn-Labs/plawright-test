@@ -7,11 +7,12 @@ import os
 import re
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from playwright.async_api import Page, TimeoutError as PWTimeout, async_playwright
@@ -608,6 +609,159 @@ async def close_review_browser():
     _review_pw = _review_browser = None
 
 
+# ---------------------------------------------------------------------------
+# Pending review sessions: after READY_FOR_REVIEW the browser/context/page stay alive so the UI can
+# Confirm & Submit or Cancel. Abandoned sessions are closed automatically after PENDING_TTL_S.
+# ---------------------------------------------------------------------------
+PENDING_TTL_S = int(os.getenv("PENDING_TTL_S", "300"))
+_pending: dict[str, dict] = {}
+
+
+async def _close_pending_entry(entry: dict):
+    t = entry.get("timer")
+    if t and t is not asyncio.current_task():
+        t.cancel()
+    for closer in (entry["context"].close, entry["browser"].close, entry["pw"].stop):
+        try:
+            await closer()
+        except Exception:
+            pass
+
+
+async def close_all_pending():
+    while _pending:
+        _, entry = _pending.popitem()
+        await _close_pending_entry(entry)
+
+
+async def _expire_pending(sid: str):
+    await asyncio.sleep(PENDING_TTL_S)
+    entry = _pending.pop(sid, None)
+    if entry:
+        logger.info("Pending session %s expired - closing browser", sid)
+        await _close_pending_entry(entry)
+
+
+def register_pending(pw, browser, context, page) -> str:
+    sid = uuid.uuid4().hex
+    entry = {"pw": pw, "browser": browser, "context": context, "page": page}
+    entry["timer"] = asyncio.create_task(_expire_pending(sid))
+    _pending[sid] = entry
+    return sid
+
+
+async def _session_from_body(request: Request):
+    """(entry, None) for a live session (removed from the store so it cannot be used twice), else (None, error response)."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    sid = (body or {}).get("session_id") if isinstance(body, dict) else None
+    entry = _pending.pop(sid, None) if sid else None
+    if entry is None:
+        return None, JSONResponse(status_code=404, content={
+            "status": "ERROR", "message": "No pending review session (it may have expired or already been used). Run the automation again.",
+            "screenshot": None, "screenshots": []})
+    if entry.get("timer"):
+        entry["timer"].cancel()
+    return entry, None
+
+
+async def _click_visible(scope, patterns: list[str]) -> Optional[str]:
+    """Click the first visible button / submit input matching a pattern (case-insensitive); returns its label."""
+    for pat in patterns:
+        rx = re.compile(pat, re.I)
+        for loc in (scope.get_by_role("button", name=rx),
+                    scope.locator("input[type=submit], input[type=button]"),
+                    scope.get_by_role("link", name=rx)):
+            for i in range(await loc.count()):
+                el = loc.nth(i)
+                try:
+                    if not await el.is_visible():
+                        continue
+                    label = ((await el.inner_text()) or (await el.get_attribute("value")) or pat).strip()
+                    if not rx.search(label):
+                        continue
+                    await el.scroll_into_view_if_needed(timeout=3000)
+                    await el.click(timeout=8000)
+                    return label
+                except Exception:
+                    continue
+    return None
+
+
+async def _settle(page):
+    try:
+        await page.wait_for_load_state("networkidle", timeout=8000)
+    except Exception:
+        pass
+    try:
+        await page.locator(SEL["spinner"]).first.wait_for(state="hidden", timeout=8000)
+    except Exception:
+        pass
+    await page.wait_for_timeout(1500)
+
+
+@app.post("/api/warranty/confirm")
+@json_errors
+async def warranty_confirm(request: Request):
+    """Click the portal's CONFIRM / SUBMIT button on the kept-open page and report the outcome."""
+    entry, err = await _session_from_body(request)
+    if err:
+        return err
+    page = entry["page"]
+    _page_var.set(page)
+    try:
+        clicked = await _click_visible(page, [r"^\s*submit\s*$", r"^\s*confirm", r"submit", r"confirm"])
+        if not clicked:
+            await shoot(page, "confirm: button not found")
+            return JSONResponse(status_code=409, content={
+                "status": "ERROR", "message": "No visible CONFIRM / SUBMIT button was found on the portal page.",
+                "portal_message": None, **shot_fields(_shots_var.get())})
+        logger.info("Clicked portal button %r", clicked)
+        await _settle(page)
+        # many portals show a modal asking to confirm again
+        dialog = page.locator(".modal.show, .modal.in, [role=dialog], .swal2-popup, .mat-mdc-dialog-container, .mat-dialog-container").first
+        if await dialog.count() and await dialog.is_visible():
+            again = await _click_visible(dialog, [r"^\s*confirm", r"^\s*(yes|ok|proceed)\s*$"])
+            if again:
+                logger.info("Clicked confirmation dialog button %r", again)
+                await _settle(page)
+        msgs = await scrape_messages(page)
+        blocking = [m for m in msgs if BLOCK_RE.search(m)]
+        await shoot(page, "after CONFIRM / SUBMIT")
+        portal_message = (blocking or msgs or [None])[-1]
+        status = "BLOCKED" if blocking else "SUBMITTED"
+        return {"status": status, "portal_message": portal_message, "portal_messages": msgs,
+                "message": (f"Clicked {clicked.upper()!r}. " if clicked else "") +
+                           ("The portal rejected the submission." if blocking else "Submitted to the portal."),
+                **shot_fields(_shots_var.get())}
+    finally:
+        await _close_pending_entry(entry)
+
+
+@app.post("/api/warranty/cancel")
+@json_errors
+async def warranty_cancel(request: Request):
+    """Best-effort click of Cancel/Back on the kept-open page, then close the browser."""
+    entry, err = await _session_from_body(request)
+    if err:
+        return err
+    page = entry["page"]
+    _page_var.set(page)
+    try:
+        try:
+            clicked = await _click_visible(page, [r"^\s*cancel\s*$", r"^\s*back\s*$", r"cancel"])
+            if clicked:
+                await _settle(page)
+        except Exception:
+            pass
+        await shoot(page, "after cancel")
+        return {"status": "CANCELLED", "message": "Registration cancelled by user.", **shot_fields(_shots_var.get())}
+    finally:
+        await _close_pending_entry(entry)
+
+
 DISCOVER_JS = """() => {
   const txt = s => (s || '').replace(/\\s+/g, ' ').trim();
   const vis = e => { const r = e.getBoundingClientRect(), c = getComputedStyle(e);
@@ -687,7 +841,9 @@ async def submit(
 
         async with lock:
             await close_review_browser()
+            await close_all_pending()
             keep_open = False
+            handed_off = False
             try:
                 _review_pw = await async_playwright().start()
                 browser = _review_browser = await launch_browser(_review_pw, CLAIM_HEADLESS)
@@ -891,9 +1047,15 @@ async def submit(
                                   message="The portal blocked this registration (see the portal message above).")
                 if not CLAIM_HEADLESS:
                     log("Browser left open for your review.")
-                return result("READY_FOR_REVIEW" if complete else "PARTIAL", extracted=extracted,
-                              message="Form filled; not submitted." if complete
-                              else "Some fields need manual attention (see needs_manual_selectors / failed).")
+                if complete:
+                    # hand the live browser over to the pending-session store (auto-closed after PENDING_TTL_S)
+                    sid = register_pending(_review_pw, browser, context, page)
+                    _review_pw = _review_browser = None
+                    handed_off = True
+                    return result("READY_FOR_REVIEW", extracted=extracted, session_id=sid, expires_in=PENDING_TTL_S,
+                                  message="Form filled; not submitted.")
+                return result("PARTIAL", extracted=extracted,
+                              message="Some fields need manual attention (see needs_manual_selectors / failed).")
             except Exception as e:
                 logger.exception("Automation failed")
                 log(f"ERROR: {e}")
@@ -904,7 +1066,7 @@ async def submit(
                 await shoot(_page_var.get(), "error")
                 return result("ERROR", message=str(e), extracted=extracted)
             finally:
-                if not keep_open:
+                if not keep_open and not handed_off:
                     await close_review_browser()
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -67,6 +67,15 @@
   #thumbs { display: flex; flex-wrap: wrap; gap: .4rem; justify-content: center; margin-top: .5rem; }
   #thumbs button { font-size: .72rem; padding: .25rem .6rem; }
   #thumbs button.on { border-color: var(--accent); color: var(--accent); }
+  #actions { display: none; margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+  #actions .row { display: flex; gap: .7rem; }
+  #actions .btn { margin-top: 0; flex: 1; }
+  #confirmBtn { background: linear-gradient(135deg, #059669, #10b981); }
+  #cancelBtn { background: rgba(248,113,113,.15); color: var(--bad); border: 1px solid var(--bad); }
+  #actions .btn:disabled { opacity: .5; cursor: not-allowed; }
+  #actions .btn.loading { cursor: wait; }
+  #cancelBtn .spin { border-color: rgba(248,113,113,.4); border-top-color: var(--bad); }
+  #actionNote { font-size: .78rem; color: var(--muted); margin-top: .6rem; }
   #lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: none; align-items: center; justify-content: center; z-index: 50; padding: 1rem; cursor: zoom-out; }
   #lightbox img { max-width: 100%; max-height: 100%; border-radius: 8px; }
   @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
@@ -139,6 +148,13 @@
     <div id="shotMeta"></div>
     <img id="shot" alt="eBridge2 portal screenshot" title="Click to zoom">
     <div id="thumbs"></div>
+    <div id="actions">
+      <div class="row">
+        <button class="btn" id="confirmBtn" type="button"><span class="spin"></span><span class="lbl">Confirm &amp; Submit</span></button>
+        <button class="btn" id="cancelBtn" type="button"><span class="spin"></span><span class="lbl">Cancel</span></button>
+      </div>
+      <div id="actionNote"></div>
+    </div>
   </section>
 
   <!-- Log -->
@@ -209,6 +225,8 @@ $("togglePw").onclick = () => {
 const BANNERS = {
   READY_FOR_REVIEW: ["ok",   "✅", "Ready for review - form filled, not submitted"],
   BLOCKED:          ["warn", "⚠️", "Blocked by the portal"],
+  SUBMITTED:        ["ok",   "✅", "Submitted to the portal"],
+  CANCELLED:        ["warn", "🚫", "Registration cancelled"],
   PARTIAL:          ["warn", "⚠️", "Needs manual attention"],
   FAILED:           ["warn", "⚠️", "Portal refused the request"],
   AUTH_EXPIRED:     ["bad",  "🔒", "Session expired - log in again"],
@@ -281,11 +299,53 @@ $("loginForm").addEventListener("submit", async e => {
   refreshHealth();
 });
 
+// review actions (Confirm & Submit / Cancel) - only valid while the server holds a pending eBridge2 page
+let pendingSession = null;
+function setActions(r) {
+  if (r.status === "READY_FOR_REVIEW" && r.session_id) {
+    pendingSession = r.session_id;
+    $("actions").style.display = "block";
+    $("confirmBtn").disabled = $("cancelBtn").disabled = false;
+    $("actionNote").textContent = `Review the live eBridge2 screenshot, then confirm or cancel. The portal page is kept open for ${Math.round((r.expires_in || 300) / 60)} min.`;
+  } else if (r.status === "BLOCKED") {
+    pendingSession = null;
+    $("actions").style.display = "block";
+    $("confirmBtn").disabled = $("cancelBtn").disabled = true;
+    $("actionNote").textContent = "The portal blocked this registration, so confirmation is not available.";
+  } else {
+    pendingSession = null;
+    $("actions").style.display = "none";
+  }
+}
+async function reviewAction(kind) {
+  if (!pendingSession) return;
+  const btn = kind === "confirm" ? $("confirmBtn") : $("cancelBtn"), other = kind === "confirm" ? $("cancelBtn") : $("confirmBtn");
+  other.disabled = true;
+  busy(btn, true, kind === "confirm" ? "Submitting…" : "Cancelling…");
+  log(kind === "confirm" ? "Clicking CONFIRM / SUBMIT on the eBridge2 portal…" : "Cancelling registration on the eBridge2 portal…");
+  const sid = pendingSession;
+  const r = await api("/api/warranty/" + kind, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: sid }) });
+  busy(btn, false);
+  const ok = r.status === "SUBMITTED" || r.status === "CANCELLED";
+  if (r.portal_message) log(`PORTAL MESSAGE: ${r.portal_message}`, "warn");
+  log(`${kind === "confirm" ? "Confirm" : "Cancel"} result: ${r.status}${r.message ? " – " + r.message : ""}`, ok ? "success" : r.status === "BLOCKED" ? "warn" : "error");
+  showShots(r);
+  showBanner(r);
+  pendingSession = null;
+  $("confirmBtn").disabled = $("cancelBtn").disabled = true;
+  $("actionNote").textContent = r.status === "SUBMITTED" ? "Submitted - the browser session is closed."
+    : r.status === "CANCELLED" ? "Cancelled - the browser session is closed."
+    : "The browser session is closed. Run the automation again to retry.";
+}
+$("confirmBtn").onclick = () => reviewAction("confirm");
+$("cancelBtn").onclick = () => reviewAction("cancel");
+
 // claim automation
 $("claimForm").addEventListener("submit", async e => {
   e.preventDefault();
   busy($("claimBtn"), true, "Playwright is running…");
   $("result").style.display = "none";
+  setActions({});
   const fd = new FormData();
   fd.append("invoice_file", $("invoiceFile").files[0]);
   // credentials are only used by the server if the saved session has expired
@@ -301,7 +361,8 @@ $("claimForm").addEventListener("submit", async e => {
     if ((r.needs_manual_selectors || []).length) log("Selectors still needed: " + r.needs_manual_selectors.join(", "), "warn");
     showShots(r);
     showBanner(r);
-    const { steps, screenshot, screenshots, wizard_steps, portal_messages, ...rest } = r;
+    setActions(r);
+    const { steps, session_id, screenshot, screenshots, wizard_steps, portal_messages, ...rest } = r;
     $("resultHead").textContent = "Status: " + r.status;
     $("resultJson").textContent = JSON.stringify(rest, null, 2);
     $("result").style.display = "block";
