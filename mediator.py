@@ -28,6 +28,7 @@ PORTAL_URL = "https://ebridge2.bridgestone.co.in/"
 # Set LOGIN_HEADLESS=1 to hide it. CLAIM_HEADLESS=0 (default) keeps the claim browser open for review.
 LOGIN_HEADLESS = os.getenv("LOGIN_HEADLESS", "0") == "1"
 CLAIM_HEADLESS = os.getenv("CLAIM_HEADLESS", "0") == "1"  # headed locally so you can review before Submit
+DROPDOWN_WAIT_MS = int(os.getenv("DROPDOWN_WAIT_MS", "5000"))  # how long to wait for the User Type dropdown / password after the entity
 LOGIN_TIMEOUT_MS = 120_000  # time allowed for login to finish (covers manual OTP/CAPTCHA)
 
 # ---------------------------------------------------------------------------
@@ -113,6 +114,10 @@ BLOCK_RE = re.compile(
     r"unable|failed|failure|error|mandatory|required|expired|blocked|incorrect|mismatch|not\s+found|try\s+again", re.I)
 
 
+# Ordinary page chrome that the scraper sees as red text but which is not a message about our action.
+IGNORE_RE = re.compile(r"^\s*(?:forgot\s+(?:your\s+)?(?:password|user\s*id|username)\s*\??|resend\s+otp|need\s+help\s*\??)\s*$", re.I)
+
+
 async def scrape_messages(page) -> list[str]:
     """Visible alert / toast / validation / modal messages currently shown by the portal."""
     if page is None:
@@ -121,7 +126,7 @@ async def scrape_messages(page) -> list[str]:
         found = await page.evaluate(SCRAPE_JS)
     except Exception:
         return []
-    return [f["text"] for f in found]
+    return [f["text"] for f in found if not IGNORE_RE.match(f["text"])]
 
 
 def json_errors(fn):
@@ -217,34 +222,69 @@ async def _do_login(browser, entity_no: str, user_type: str, password: str, shot
         # LOGIN WITH PASSWORD
         await click_first_visible(page, ["LOGIN WITH PASSWORD"])
 
-        # Entity number (+ Proceed if shown)
+        # Entity number. The portal only reveals the User Type dropdown and the password field after this
+        # field loses focus and it has looked the entity up, so blur it (Tab) instead of waiting blindly.
         entity = page.locator(
             "input[type='text']:visible, input[type='number']:visible, "
             "input:not([type='password']):not([type='hidden']):not([type='checkbox']):not([type='radio']):visible"
         ).first
         await entity.wait_for(state="visible")
         await entity.fill(entity_no)
-        await click_first_visible(page, ["Proceed"])
+        await entity.press("Tab")
 
-        # User type <select>, by label (exact, then whitespace-insensitive)
-        select = page.locator("select").first
-        await select.wait_for(state="attached")
+        # User Type: a native <select> (seen on the live page) or a custom dropdown. Short waits, never 20s.
+        native = page.locator("select").first
+        custom = page.locator("[role=combobox], mat-select, ng-select").first
+
+        async def wait_dropdown(ms: int):
+            for loc in (native, custom):
+                try:
+                    await loc.wait_for(state="attached", timeout=ms // 2)
+                    return loc
+                except Exception:
+                    continue
+            return None
+
+        dropdown = await wait_dropdown(DROPDOWN_WAIT_MS)
+        if dropdown is None:   # nudge once: some builds only look the entity up on "Proceed"
+            await click_first_visible(page, ["Proceed"])
+            dropdown = await wait_dropdown(DROPDOWN_WAIT_MS)
+
+        if dropdown is not None and dropdown == native:
+            try:
+                await native.select_option(label=user_type, timeout=3000)
+            except Exception:
+                labels = await native.locator("option").all_inner_texts()
+                norm = lambda s: re.sub(r"\s+", "", s).lower()
+                match = next((l for l in labels if norm(l) == norm(user_type)), None)
+                if match is None:
+                    return {"status": "FAILED", "url": page.url,
+                            "message": f"User type '{user_type}' not in dropdown. Options: {labels}"}
+                await native.select_option(label=match)
+        elif dropdown is not None:   # custom dropdown: open it and click the matching option
+            await custom.click()
+            opt = page.get_by_role("option", name=re.compile(re.escape(user_type), re.I))
+            if await opt.count() == 0:
+                opt = page.get_by_text(user_type, exact=False)
+            await opt.first.click(timeout=4000)
+
+        # Password (appears together with the dropdown)
+        pwd = page.locator("input[type='password']").first
         try:
-            await select.select_option(label=user_type, timeout=3000)
+            await pwd.wait_for(state="attached", timeout=DROPDOWN_WAIT_MS if dropdown is not None else 1000)
         except Exception:
-            labels = await select.locator("option").all_inner_texts()
-            norm = lambda s: re.sub(r"\s+", "", s).lower()
-            match = next((l for l in labels if norm(l) == norm(user_type)), None)
-            if match is None:
-                return {
-                    "status": "FAILED",
-                    "url": page.url,
-                    "message": f"User type '{user_type}' not in dropdown. Options: {labels}",
-                }
-            await select.select_option(label=match)
-
-        # Password
-        await page.locator("input[type='password']").first.fill(password)
+            seen = await page.evaluate(DISCOVER_JS)
+            summary = ", ".join(sorted({f"{c['tag']}:{c.get('formcontrolname') or c.get('placeholder') or c.get('text') or '?'}"
+                                        for c in seen if c.get("tag") != "button" or c.get("text")}))
+            return {"status": "FAILED", "url": page.url,
+                    "message": ("The portal did not show the User Type / Password fields "
+                                f"~{2 * DROPDOWN_WAIT_MS // 1000}s after the Entity Number was entered "
+                                "(entity not recognised, or the portal is blocking/slow for this server). "
+                                f"Controls on screen: {summary}")}
+        if dropdown is None:
+            log_note = "User Type dropdown not shown; continued without selecting it."
+            logger.warning(log_note)
+        await pwd.fill(password)
 
         # Submit (fallback: Enter)
         clicked = await click_first_visible(page, ["Login", "Submit", "Proceed", "Sign in"])
