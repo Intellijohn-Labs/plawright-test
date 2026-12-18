@@ -29,6 +29,15 @@ PORTAL_URL = "https://ebridge2.bridgestone.co.in/"
 LOGIN_HEADLESS = os.getenv("LOGIN_HEADLESS", "0") == "1"
 CLAIM_HEADLESS = os.getenv("CLAIM_HEADLESS", "0") == "1"  # headed locally so you can review before Submit
 DROPDOWN_WAIT_MS = int(os.getenv("DROPDOWN_WAIT_MS", "5000"))  # how long to wait for the User Type dropdown / password after the entity
+LOW_MEMORY_ARGS = [  # keep Chromium small enough for a 512 MB Render instance
+    "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions",
+    "--disable-software-rasterizer", "--disable-background-networking", "--mute-audio",
+]
+# --single-process saves the most RAM but is flaky in Chromium (can crash on new pages/contexts), so it is opt-in.
+if os.getenv("CHROMIUM_SINGLE_PROCESS", "0") == "1":
+    LOW_MEMORY_ARGS.append("--single-process")
+# In headless runs, skip images/fonts/media: big RAM saving, and screenshots stay readable. Set to 0 to keep them.
+BLOCK_HEAVY = os.getenv("BLOCK_HEAVY_RESOURCES", "1") == "1"
 LOGIN_TIMEOUT_MS = 120_000  # time allowed for login to finish (covers manual OTP/CAPTCHA)
 
 # ---------------------------------------------------------------------------
@@ -60,6 +69,23 @@ MAX_NEXT_CLICKS = 4
 SELECTORS_CONFIGURED = not any(v.startswith("TODO_") for v in SEL.values())
 
 logger = logging.getLogger("mediator")
+
+
+async def launch_browser(pw, headless: bool):
+    return await pw.chromium.launch(headless=headless, args=LOW_MEMORY_ARGS)
+
+
+async def new_ctx(browser, headless: bool, **kw):
+    """New browser context; in headless mode abort heavy resources (images, fonts, media) to save RAM."""
+    ctx = await browser.new_context(**kw)
+    if headless and BLOCK_HEAVY:
+        async def lean(route):
+            if route.request.resource_type in ("image", "font", "media"):
+                await route.abort()
+            else:
+                await route.continue_()
+        await ctx.route("**/*", lean)
+    return ctx
 
 # Per-request screenshot state (each request runs in its own task, so this is isolated).
 _shots_var: contextvars.ContextVar = contextvars.ContextVar("shots", default=None)
@@ -211,7 +237,7 @@ async def do_login(browser, entity_no: str, user_type: str, password: str) -> di
 
 async def _do_login(browser, entity_no: str, user_type: str, password: str, shots: list, msgs: list) -> dict:
     """Drive the portal login in a fresh context and save the session on success."""
-    context = await browser.new_context()
+    context = await new_ctx(browser, LOGIN_HEADLESS)
     page = None
     try:
         page = await context.new_page()
@@ -325,11 +351,16 @@ async def login(
 ):
     async with lock:
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=LOGIN_HEADLESS)
+            browser = None
             try:
+                browser = await launch_browser(p, LOGIN_HEADLESS)
                 return await do_login(browser, entity_no, user_type, password)
             finally:
-                await browser.close()
+                if browser is not None:       # never leave an orphaned Chromium holding RAM
+                    try:
+                        await browser.close()
+                    except Exception:
+                        pass
 
 
 load_dotenv(BASE / ".env")
@@ -656,14 +687,15 @@ async def submit(
 
         async with lock:
             await close_review_browser()
-            _review_pw = await async_playwright().start()
-            browser = _review_browser = await _review_pw.chromium.launch(headless=CLAIM_HEADLESS)
             keep_open = False
             try:
+                _review_pw = await async_playwright().start()
+                browser = _review_browser = await launch_browser(_review_pw, CLAIM_HEADLESS)
+
                 async def open_portal():
                     """New context from saved session; returns (context, page, session_ok)."""
-                    ctx = await browser.new_context(storage_state=str(AUTH_FILE)) if AUTH_FILE.exists() \
-                        else await browser.new_context()
+                    ctx = await new_ctx(browser, CLAIM_HEADLESS, storage_state=str(AUTH_FILE)) if AUTH_FILE.exists() \
+                        else await new_ctx(browser, CLAIM_HEADLESS)
                     pg = await ctx.new_page()
                     _page_var.set(pg)
                     pg.set_default_timeout(20_000)
