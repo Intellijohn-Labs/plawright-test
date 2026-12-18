@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/playwright/python:v1.49.0-jammy
+FROM mcr.microsoft.com/playwright/python:v1.66.0-jammy
 
 WORKDIR /app
 ENV LOGIN_HEADLESS=1 \

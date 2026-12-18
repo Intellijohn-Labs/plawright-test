@@ -1,6 +1,6 @@
 fastapi
 uvicorn
-playwright
+playwright==1.66.0
 python-dotenv
 python-multipart
 pdfplumber
