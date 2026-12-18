@@ -48,9 +48,18 @@
   .loading .spin { display: inline-block; } @keyframes s { to { transform: rotate(360deg); } }
   .result { margin-top: 1rem; padding: 1rem; border-radius: 12px; border: 1px solid var(--border); background: var(--log); display: none; }
   pre { margin: .5rem 0 0; white-space: pre-wrap; word-break: break-word; font-size: .78rem; color: var(--muted); }
-  #log { max-height: 240px; overflow: auto; font: .78rem ui-monospace, Menlo, monospace; background: var(--log); border-radius: 10px; padding: .8rem; }
+  #log { max-height: 420px; overflow: auto; font: .78rem ui-monospace, Menlo, monospace; background: var(--log); border-radius: 10px; padding: .8rem; }
   #log div { padding: .15rem 0; } .t { color: var(--muted); margin-right: .5rem; }
   .info { color: var(--text); } .success { color: var(--ok); } .error { color: var(--bad); } .warn { color: var(--warn); }
+  #view { text-align: center; }
+  #viewEmpty { color: var(--muted); font-size: .85rem; padding: 2.5rem 0; }
+  #shot { max-width: 100%; border-radius: 10px; border: 1px solid var(--border); cursor: zoom-in; display: none; }
+  #shotMeta { font-size: .78rem; color: var(--muted); margin: .6rem 0 .2rem; display: none; }
+  #thumbs { display: flex; flex-wrap: wrap; gap: .4rem; justify-content: center; margin-top: .5rem; }
+  #thumbs button { font-size: .72rem; padding: .25rem .6rem; }
+  #thumbs button.on { border-color: var(--accent); color: var(--accent); }
+  #lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: none; align-items: center; justify-content: center; z-index: 50; padding: 1rem; cursor: zoom-out; }
+  #lightbox img { max-width: 100%; max-height: 100%; border-radius: 8px; }
   @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -106,11 +115,22 @@
   </section>
 
   <!-- Log -->
-  <section class="card full">
+  <section class="card">
     <h2>Live Status Log <button class="ghost" id="clearLog">Clear</button></h2>
     <div id="log"></div>
   </section>
+
+  <!-- Portal view -->
+  <section class="card" id="view">
+    <h2>Portal View (eBridge2 Preview)
+      <span><button class="ghost" id="openShot" disabled>Open in new tab</button></span></h2>
+    <div id="viewEmpty">Screenshots of the portal appear here after a login or automation run.</div>
+    <div id="shotMeta"></div>
+    <img id="shot" alt="eBridge2 portal screenshot" title="Click to zoom">
+    <div id="thumbs"></div>
+  </section>
 </main>
+<div id="lightbox"><img alt="eBridge2 portal screenshot (zoomed)"></div>
 
 <script>
 const API = location.protocol === "file:" ? "http://localhost:8000" : "";
@@ -168,6 +188,41 @@ $("togglePw").onclick = () => {
   p.type = show ? "text" : "password"; $("togglePw").textContent = show ? "Hide" : "Show";
 };
 
+// portal view
+let currentShot = null;
+function dataUrlToBlobUrl(u) {
+  const [head, b64] = u.split(",");
+  const bin = atob(b64), arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return URL.createObjectURL(new Blob([arr], { type: head.match(/:(.*?);/)[1] }));
+}
+function showShot(item, total, idx) {
+  currentShot = item.image;
+  $("viewEmpty").style.display = "none";
+  $("shot").src = item.image; $("shot").style.display = "inline-block";
+  $("shotMeta").style.display = "block";
+  $("shotMeta").textContent = `${item.label}${total > 1 ? `  (${idx + 1}/${total})` : ""}`;
+  $("openShot").disabled = false;
+  document.querySelectorAll("#thumbs button").forEach((b, i) => b.classList.toggle("on", i === idx));
+}
+function showShots(r) {
+  const list = (r.screenshots && r.screenshots.length) ? r.screenshots
+             : r.screenshot ? [{ label: "latest", image: r.screenshot }] : [];
+  if (!list.length) return;
+  $("thumbs").innerHTML = "";
+  list.forEach((it, i) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "ghost"; b.textContent = `${i + 1}. ${it.label}`;
+    b.onclick = () => showShot(it, list.length, i);
+    $("thumbs").append(b);
+  });
+  showShot(list[list.length - 1], list.length, list.length - 1);   // latest first
+}
+$("openShot").onclick = () => { if (currentShot) window.open(dataUrlToBlobUrl(currentShot), "_blank"); };
+$("shot").onclick = () => { $("lightbox").querySelector("img").src = currentShot; $("lightbox").style.display = "flex"; };
+$("lightbox").onclick = () => { $("lightbox").style.display = "none"; };
+document.addEventListener("keydown", e => { if (e.key === "Escape") $("lightbox").style.display = "none"; });
+
 // login
 $("loginForm").addEventListener("submit", async e => {
   e.preventDefault();
@@ -177,6 +232,7 @@ $("loginForm").addEventListener("submit", async e => {
     const fd = new FormData(e.target);
     const r = await api("/api/login", { method: "POST", body: fd });
     log(`Login ${r.status}: ${r.message}${r.url ? " [" + r.url + "]" : ""}`, r.status === "SUCCESS" ? "success" : "error");
+    showShots(r);
     if (r.status === "SUCCESS") $("password").value = "";
   } catch (err) { log("Login request failed: " + err, "error"); }
   busy($("loginBtn"), false);
@@ -201,7 +257,8 @@ $("claimForm").addEventListener("submit", async e => {
     const cls = { READY_FOR_REVIEW: "success", PARTIAL: "warn" }[r.status] || "error";
     log(`Result: ${r.status}${r.message ? " – " + r.message : ""}`, cls);
     if ((r.needs_manual_selectors || []).length) log("Selectors still needed: " + r.needs_manual_selectors.join(", "), "warn");
-    const { steps, ...rest } = r;
+    showShots(r);
+    const { steps, screenshot, screenshots, wizard_steps, ...rest } = r;
     $("resultHead").textContent = "Status: " + r.status;
     $("resultJson").textContent = JSON.stringify(rest, null, 2);
     $("result").style.display = "block";

@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import contextvars
 import functools
 import logging
 import os
@@ -58,16 +60,44 @@ SELECTORS_CONFIGURED = not any(v.startswith("TODO_") for v in SEL.values())
 
 logger = logging.getLogger("mediator")
 
+# Per-request screenshot state (each request runs in its own task, so this is isolated).
+_shots_var: contextvars.ContextVar = contextvars.ContextVar("shots", default=None)
+_page_var: contextvars.ContextVar = contextvars.ContextVar("page", default=None)
+
+
+async def shoot(page, label: str, shots: Optional[list] = None) -> Optional[str]:
+    """JPEG screenshot of the current viewport as a data URL; also appended to the request's list."""
+    if page is None:
+        return None
+    try:
+        raw = await page.screenshot(type="jpeg", quality=65, full_page=False, timeout=8000)
+    except Exception:
+        return None
+    url = "data:image/jpeg;base64," + base64.b64encode(raw).decode()
+    lst = shots if shots is not None else _shots_var.get()
+    if lst is not None:
+        lst.append({"label": label, "image": url})
+    return url
+
+
+def shot_fields(shots: Optional[list]) -> dict:
+    shots = shots or []
+    return {"screenshot": shots[-1]["image"] if shots else None, "screenshots": shots}
+
 
 def json_errors(fn):
-    """Log the full traceback and always answer with JSON {"status": "ERROR", "message": ...} (HTTP 500)."""
+    """Log the full traceback and always answer with JSON {"status": "ERROR", "message", "screenshot"} (HTTP 500)."""
     @functools.wraps(fn)  # keeps the signature so FastAPI still parses the form/file params
     async def wrapper(*args, **kwargs):
+        _shots_var.set([])
+        _page_var.set(None)
         try:
             return await fn(*args, **kwargs)
         except Exception as e:
             logger.exception("Unhandled error in %s", fn.__name__)
-            return JSONResponse(status_code=500, content={"status": "ERROR", "message": str(e) or type(e).__name__})
+            await shoot(_page_var.get(), "error")
+            return JSONResponse(status_code=500, content={
+                "status": "ERROR", "message": str(e) or type(e).__name__, **shot_fields(_shots_var.get())})
     return wrapper
 
 
@@ -125,10 +155,19 @@ async def health():
 
 
 async def do_login(browser, entity_no: str, user_type: str, password: str) -> dict:
+    """Drive the portal login; the result carries `screenshot` / `screenshots` of the final screen."""
+    shots: list = []
+    res = await _do_login(browser, entity_no, user_type, password, shots)
+    return {**res, **shot_fields(shots)}
+
+
+async def _do_login(browser, entity_no: str, user_type: str, password: str, shots: list) -> dict:
     """Drive the portal login in a fresh context and save the session on success."""
     context = await browser.new_context()
+    page = None
     try:
         page = await context.new_page()
+        _page_var.set(page)
         page.set_default_timeout(20_000)
         await page.goto(LOGIN_URL, wait_until="domcontentloaded")
 
@@ -189,10 +228,12 @@ async def do_login(browser, entity_no: str, user_type: str, password: str) -> di
     except Exception as e:
         return {"status": "ERROR", "url": "", "message": str(e)}
     finally:
+        await shoot(page, "login result", shots)   # page is still open here (never captured while typing the password)
         await context.close()
 
 
 @app.post("/api/login")
+@json_errors
 async def login(
     entity_no: str = Form(...),
     user_type: str = Form(...),
@@ -495,7 +536,8 @@ async def submit(
     needs_selector: list[str] = []
     failed: dict = {}
     result = lambda status, **kw: {"status": status, "steps": steps, "filled": filled,
-                                   "needs_manual_selectors": needs_selector, "failed": failed, "wizard_steps": wizard, **kw}
+                                   "needs_manual_selectors": needs_selector, "failed": failed, "wizard_steps": wizard,
+                                   **shot_fields(_shots_var.get()), **kw}
 
     tmp_dir = tempfile.mkdtemp(prefix="warranty_")
     try:
@@ -528,6 +570,7 @@ async def submit(
                     ctx = await browser.new_context(storage_state=str(AUTH_FILE)) if AUTH_FILE.exists() \
                         else await browser.new_context()
                     pg = await ctx.new_page()
+                    _page_var.set(pg)
                     pg.set_default_timeout(20_000)
                     await pg.goto(PORTAL_URL, wait_until="domcontentloaded")
                     await pg.wait_for_timeout(3000)
@@ -546,6 +589,7 @@ async def submit(
                     log("Session expired - logging in with the supplied credentials…")
                     res = await do_login(browser, entity_no, user_type, password)
                     log(f"Login {res['status']}: {res['message']}")
+                    _shots_var.get().extend(res.get("screenshots") or [])
                     if res["status"] != "SUCCESS":
                         return result("AUTH_EXPIRED", message=res["message"], extracted=extracted)
                     context, page, ok = await open_portal()
@@ -554,6 +598,7 @@ async def submit(
                                       extracted=extracted)
                 keep_open = not CLAIM_HEADLESS
                 log("Session OK.")
+                await shoot(page, "portal home (session OK)")
 
                 # 2. Home page -> WARRANTY -> NEW WARRANTY REGISTRATION
                 try:
@@ -567,6 +612,7 @@ async def submit(
                 if on_login_page(page):
                     return result("AUTH_EXPIRED", message="Session expired.", extracted=extracted)
                 log("NEW WARRANTY REGISTRATION form opened.")
+                await shoot(page, "registration form opened")
 
                 # 3. Fill whatever the current wizard step shows, click NEXT, repeat.
                 name_parts = (data["customer_name"] or "").split(None, 1)
@@ -640,6 +686,7 @@ async def submit(
                     except Exception as e:
                         controls = [{"error": str(e).splitlines()[0]}]
                     wizard.append({"step": label, "controls": controls})
+                    await shoot(page, label)
                     log(f"[{label}] {len(controls)} visible controls recorded")
 
                 await fill_visible_fields()
@@ -693,6 +740,7 @@ async def submit(
                 else:
                     log("STOPPED: the final SUBMIT button is not on screen yet - continue the wizard manually.")
 
+                await shoot(page, "final screen (stopped before CONFIRM / SUBMIT)")
                 complete = not (needs_selector or failed)
                 if not CLAIM_HEADLESS:
                     log("Browser left open for your review.")
@@ -700,7 +748,9 @@ async def submit(
                               message="Form filled; not submitted." if complete
                               else "Some fields need manual attention (see needs_manual_selectors / failed).")
             except Exception as e:
+                logger.exception("Automation failed")
                 log(f"ERROR: {e}")
+                await shoot(_page_var.get(), "error")
                 return result("ERROR", message=str(e), extracted=extracted)
             finally:
                 if not keep_open:
