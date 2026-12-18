@@ -85,6 +85,45 @@ def shot_fields(shots: Optional[list]) -> dict:
     return {"screenshot": shots[-1]["image"] if shots else None, "screenshots": shots}
 
 
+SCRAPE_JS = r"""() => {
+  const SEL = '.alert, .alert-danger, .alert-warning, .error, .errors, .toast, .toast-message, .toast-error, .toast-warning, .text-danger, .invalid-feedback, .mat-error, .mat-mdc-form-field-error, [role=alert], .swal2-popup, .swal2-html-container, .snackbar, .notification, .modal.show .modal-body, .modal.in .modal-body, .error-msg, .errorMsg, .err-msg, .validation-error';
+  const KEY = /already\s+(?:registered|exist)|duplicate|invalid|not\s+valid|exist|not\s+allowed|not\s+eligible|cannot|can't|unable|failed|failure|error|mandatory|required|expired|blocked|incorrect|mismatch|not\s+found|try\s+again/i;
+  const txt = s => (s || '').replace(/\s+/g, ' ').trim();
+  const vis = e => { const r = e.getBoundingClientRect(), c = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && c.display !== 'none' && c.visibility !== 'hidden' && c.opacity !== '0'; };
+  const isRed = e => { const m = getComputedStyle(e).color.match(/\d+/g); if (!m) return false;
+    const [r, g, b] = m.map(Number); return r >= 150 && g <= 90 && b <= 90; };
+  const out = [], seen = new Set();
+  const add = (t, kind) => { t = txt(t); if (t.length < 8 || t.length > 400 || seen.has(t)) return; seen.add(t); out.push({ text: t, kind }); };
+  document.querySelectorAll(SEL).forEach(e => { if (vis(e)) add(e.innerText, 'alert'); });
+  // leaf elements whose text reads like an error, or which are rendered in red
+  document.querySelectorAll('body *').forEach(e => {
+    if (!vis(e) || e.children.length > 0 || /^(SCRIPT|STYLE|OPTION|BUTTON|LABEL|INPUT|A)$/.test(e.tagName) || e.closest('button, a, label, nav, header, footer')) return;
+    const t = txt(e.innerText);
+    if (t.length < 8 || t.length > 400) return;
+    if (isRed(e)) add(t, 'red-text'); else if (KEY.test(t) && !/^skip to/i.test(t)) add(t, 'keyword');
+  });
+  // drop containers whose text merely wraps another, more specific message
+  return out.filter(a => !out.some(b => b !== a && a.text.length > b.text.length && a.text.includes(b.text)));
+}"""
+
+# Messages that mean "the portal refused / flagged something" (vs. harmless red text).
+BLOCK_RE = re.compile(
+    r"already\s+(?:registered|exist)|duplicate|invalid|not\s+valid|exist|not\s+allowed|not\s+eligible|cannot|can't|"
+    r"unable|failed|failure|error|mandatory|required|expired|blocked|incorrect|mismatch|not\s+found|try\s+again", re.I)
+
+
+async def scrape_messages(page) -> list[str]:
+    """Visible alert / toast / validation / modal messages currently shown by the portal."""
+    if page is None:
+        return []
+    try:
+        found = await page.evaluate(SCRAPE_JS)
+    except Exception:
+        return []
+    return [f["text"] for f in found]
+
+
 def json_errors(fn):
     """Log the full traceback and always answer with JSON {"status": "ERROR", "message", "screenshot"} (HTTP 500)."""
     @functools.wraps(fn)  # keeps the signature so FastAPI still parses the form/file params
@@ -95,9 +134,12 @@ def json_errors(fn):
             return await fn(*args, **kwargs)
         except Exception as e:
             logger.exception("Unhandled error in %s", fn.__name__)
+            msgs = await scrape_messages(_page_var.get())
             await shoot(_page_var.get(), "error")
             return JSONResponse(status_code=500, content={
-                "status": "ERROR", "message": str(e) or type(e).__name__, **shot_fields(_shots_var.get())})
+                "status": "ERROR", "message": str(e) or type(e).__name__,
+                "portal_message": msgs[-1] if msgs else None, "portal_messages": msgs,
+                **shot_fields(_shots_var.get())})
     return wrapper
 
 
@@ -157,11 +199,12 @@ async def health():
 async def do_login(browser, entity_no: str, user_type: str, password: str) -> dict:
     """Drive the portal login; the result carries `screenshot` / `screenshots` of the final screen."""
     shots: list = []
-    res = await _do_login(browser, entity_no, user_type, password, shots)
-    return {**res, **shot_fields(shots)}
+    msgs: list = []
+    res = await _do_login(browser, entity_no, user_type, password, shots, msgs)
+    return {**res, "portal_message": msgs[-1] if msgs else None, "portal_messages": msgs, **shot_fields(shots)}
 
 
-async def _do_login(browser, entity_no: str, user_type: str, password: str, shots: list) -> dict:
+async def _do_login(browser, entity_no: str, user_type: str, password: str, shots: list, msgs: list) -> dict:
     """Drive the portal login in a fresh context and save the session on success."""
     context = await browser.new_context()
     page = None
@@ -228,6 +271,7 @@ async def _do_login(browser, entity_no: str, user_type: str, password: str, shot
     except Exception as e:
         return {"status": "ERROR", "url": "", "message": str(e)}
     finally:
+        msgs.extend(await scrape_messages(page))
         await shoot(page, "login result", shots)   # page is still open here (never captured while typing the password)
         await context.close()
 
@@ -533,10 +577,21 @@ async def submit(
     log = steps.append
     filled: dict = {}
     wizard: list = []  # controls discovered on each wizard step
+    portal_msgs: list = []  # [{"step", "text"}] alerts/validation messages the portal showed
+    latest_scan: list = []  # messages visible on the most recent scan
+
+    def current_portal_message():
+        """Most relevant message on screen now (blocking-looking first), else the last one ever seen."""
+        for pool in (latest_scan, [m["text"] for m in portal_msgs]):
+            hits = [t for t in pool if BLOCK_RE.search(t)]
+            if hits:
+                return hits[-1]
+        return latest_scan[-1] if latest_scan else None
     needs_selector: list[str] = []
     failed: dict = {}
     result = lambda status, **kw: {"status": status, "steps": steps, "filled": filled,
                                    "needs_manual_selectors": needs_selector, "failed": failed, "wizard_steps": wizard,
+                                   "portal_message": current_portal_message(), "portal_messages": portal_msgs,
                                    **shot_fields(_shots_var.get()), **kw}
 
     tmp_dir = tempfile.mkdtemp(prefix="warranty_")
@@ -589,6 +644,9 @@ async def submit(
                     log("Session expired - logging in with the supplied credentials…")
                     res = await do_login(browser, entity_no, user_type, password)
                     log(f"Login {res['status']}: {res['message']}")
+                    if res.get("portal_message"):
+                        portal_msgs.append({"step": "login", "text": res["portal_message"]})
+                        log(f"PORTAL MESSAGE [login]: {res['portal_message']}")
                     _shots_var.get().extend(res.get("screenshots") or [])
                     if res["status"] != "SUCCESS":
                         return result("AUTH_EXPIRED", message=res["message"], extracted=extracted)
@@ -680,7 +738,17 @@ async def submit(
                         pass
                     await page.wait_for_timeout(700)
 
+                async def scan(label: str):
+                    """Scrape visible portal alerts; log any that are new."""
+                    msgs = await scrape_messages(page)
+                    latest_scan[:] = msgs
+                    for t in msgs:
+                        if not any(m["text"] == t for m in portal_msgs):
+                            portal_msgs.append({"step": label, "text": t})
+                            log(f"PORTAL MESSAGE [{label}]: {t}")
+
                 async def snapshot(label: str):
+                    await scan(label)
                     try:
                         controls = await page.evaluate(DISCOVER_JS)
                     except Exception as e:
@@ -698,6 +766,7 @@ async def submit(
                         await nxt.first.wait_for(state="visible", timeout=6000)
                     except Exception:
                         log("NEXT is still disabled - this step needs manual input")
+                        await scan("NEXT disabled")
                         break
                     try:
                         # only NEXT is ever clicked - never Confirm/Yes/OK/SUBMIT
@@ -740,8 +809,14 @@ async def submit(
                 else:
                     log("STOPPED: the final SUBMIT button is not on screen yet - continue the wizard manually.")
 
+                await scan("final screen")
                 await shoot(page, "final screen (stopped before CONFIRM / SUBMIT)")
                 complete = not (needs_selector or failed)
+                blocking = current_portal_message()
+                if not complete and blocking and BLOCK_RE.search(blocking):
+                    log(f"BLOCKED by portal: {blocking}")
+                    return result("BLOCKED", extracted=extracted,
+                                  message="The portal blocked this registration (see the portal message above).")
                 if not CLAIM_HEADLESS:
                     log("Browser left open for your review.")
                 return result("READY_FOR_REVIEW" if complete else "PARTIAL", extracted=extracted,
@@ -750,6 +825,10 @@ async def submit(
             except Exception as e:
                 logger.exception("Automation failed")
                 log(f"ERROR: {e}")
+                try:
+                    await scan("error")
+                except Exception:
+                    pass
                 await shoot(_page_var.get(), "error")
                 return result("ERROR", message=str(e), extracted=extracted)
             finally:

@@ -51,6 +51,15 @@
   #log { max-height: 420px; overflow: auto; font: .78rem ui-monospace, Menlo, monospace; background: var(--log); border-radius: 10px; padding: .8rem; }
   #log div { padding: .15rem 0; } .t { color: var(--muted); margin-right: .5rem; }
   .info { color: var(--text); } .success { color: var(--ok); } .error { color: var(--bad); } .warn { color: var(--warn); }
+  #banner { display: none; border-width: 2px; }
+  #banner .bt { font-weight: 700; font-size: 1.05rem; display: flex; align-items: center; gap: .5rem; }
+  #banner .bm { margin-top: .6rem; padding: .7rem .9rem; border-radius: 10px; background: var(--log); font-size: .92rem; white-space: pre-wrap; word-break: break-word; }
+  #banner .bm b { display: block; font-size: .68rem; letter-spacing: .6px; text-transform: uppercase; color: var(--muted); margin-bottom: .25rem; }
+  #banner .more { margin-top: .5rem; font-size: .78rem; color: var(--muted); }
+  #banner.ok   { border-color: var(--ok);   background: rgba(52,211,153,.12); }
+  #banner.warn { border-color: var(--warn); background: rgba(251,191,36,.14); }
+  #banner.bad  { border-color: var(--bad);  background: rgba(248,113,113,.14); }
+  #banner.ok .bt { color: var(--ok); } #banner.warn .bt { color: var(--warn); } #banner.bad .bt { color: var(--bad); }
   #view { text-align: center; }
   #viewEmpty { color: var(--muted); font-size: .85rem; padding: 2.5rem 0; }
   #shot { max-width: 100%; border-radius: 10px; border: 1px solid var(--border); cursor: zoom-in; display: none; }
@@ -114,10 +123,12 @@
     </div>
   </section>
 
-  <!-- Log -->
-  <section class="card">
-    <h2>Live Status Log <button class="ghost" id="clearLog">Clear</button></h2>
-    <div id="log"></div>
+  <!-- Outcome banner -->
+  <section class="card full" id="banner" role="status" aria-live="polite">
+    <div class="bt"><span id="bIcon"></span><span id="bTitle"></span></div>
+    <div class="bm" id="bPortal" style="display:none"><b>Message from the eBridge2 portal</b><span id="bPortalText"></span></div>
+    <div class="bm" id="bApp" style="display:none"><b>Automation message</b><span id="bAppText"></span></div>
+    <div class="more" id="bMore"></div>
   </section>
 
   <!-- Portal view -->
@@ -128,6 +139,12 @@
     <div id="shotMeta"></div>
     <img id="shot" alt="eBridge2 portal screenshot" title="Click to zoom">
     <div id="thumbs"></div>
+  </section>
+
+  <!-- Log -->
+  <section class="card">
+    <h2>Live Status Log <button class="ghost" id="clearLog">Clear</button></h2>
+    <div id="log"></div>
   </section>
 </main>
 <div id="lightbox"><img alt="eBridge2 portal screenshot (zoomed)"></div>
@@ -188,6 +205,30 @@ $("togglePw").onclick = () => {
   p.type = show ? "text" : "password"; $("togglePw").textContent = show ? "Hide" : "Show";
 };
 
+// outcome banner
+const BANNERS = {
+  READY_FOR_REVIEW: ["ok",   "✅", "Ready for review - form filled, not submitted"],
+  BLOCKED:          ["warn", "⚠️", "Blocked by the portal"],
+  PARTIAL:          ["warn", "⚠️", "Needs manual attention"],
+  FAILED:           ["warn", "⚠️", "Portal refused the request"],
+  AUTH_EXPIRED:     ["bad",  "🔒", "Session expired - log in again"],
+  ERROR:            ["bad",  "⛔", "Error"],
+  SUCCESS:          ["ok",   "✅", "Success"],
+};
+function showBanner(r) {
+  const [cls, icon, title] = BANNERS[r.status] || ["bad", "⛔", "Status: " + r.status];
+  const b = $("banner");
+  b.className = "card full " + cls; b.style.display = "block";
+  $("bIcon").textContent = icon; $("bTitle").textContent = title;
+  const pm = r.portal_message;
+  $("bPortal").style.display = pm ? "block" : "none"; $("bPortalText").textContent = pm || "";
+  const am = r.message && r.message !== pm ? r.message : "";
+  $("bApp").style.display = am ? "block" : "none"; $("bAppText").textContent = am;
+  const others = (r.portal_messages || []).map(m => m.text || m).filter(t => t !== pm);
+  $("bMore").textContent = others.length ? "Other portal messages: " + others.join("  |  ") : "";
+  b.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
 // portal view
 let currentShot = null;
 function dataUrlToBlobUrl(u) {
@@ -233,8 +274,9 @@ $("loginForm").addEventListener("submit", async e => {
     const r = await api("/api/login", { method: "POST", body: fd });
     log(`Login ${r.status}: ${r.message}${r.url ? " [" + r.url + "]" : ""}`, r.status === "SUCCESS" ? "success" : "error");
     showShots(r);
+    showBanner(r);
     if (r.status === "SUCCESS") $("password").value = "";
-  } catch (err) { log("Login request failed: " + err, "error"); }
+  } catch (err) { log("Login request failed: " + err, "error"); showBanner({ status: "ERROR", message: String(err) }); }
   busy($("loginBtn"), false);
   refreshHealth();
 });
@@ -253,17 +295,18 @@ $("claimForm").addEventListener("submit", async e => {
   log(`Starting warranty automation for ${$("invoiceFile").files[0].name}…`);
   try {
     const r = await api("/api/warranty/submit", { method: "POST", body: fd });
-    (r.steps || []).forEach(t => log(t, /^(FAILED|ERROR|Extraction failed)/.test(t) ? "error" : /^(SKIP|Session|Cannot|Could not)/.test(t) ? "warn" : /^(Filled|Attached|STOPPED|Extracted)/.test(t) ? "success" : "info"));
-    const cls = { READY_FOR_REVIEW: "success", PARTIAL: "warn" }[r.status] || "error";
+    (r.steps || []).forEach(t => log(t, /^(FAILED|ERROR|Extraction failed)/.test(t) ? "error" : /^(SKIP|Session|Cannot|Could not|PORTAL MESSAGE|BLOCKED|NEXT)/.test(t) ? "warn" : /^(Filled|Attached|STOPPED|Extracted)/.test(t) ? "success" : "info"));
+    const cls = { READY_FOR_REVIEW: "success", PARTIAL: "warn", BLOCKED: "warn" }[r.status] || "error";
     log(`Result: ${r.status}${r.message ? " – " + r.message : ""}`, cls);
     if ((r.needs_manual_selectors || []).length) log("Selectors still needed: " + r.needs_manual_selectors.join(", "), "warn");
     showShots(r);
-    const { steps, screenshot, screenshots, wizard_steps, ...rest } = r;
+    showBanner(r);
+    const { steps, screenshot, screenshots, wizard_steps, portal_messages, ...rest } = r;
     $("resultHead").textContent = "Status: " + r.status;
     $("resultJson").textContent = JSON.stringify(rest, null, 2);
     $("result").style.display = "block";
     if (r.status === "AUTH_EXPIRED") refreshHealth();
-  } catch (err) { log("Request failed: " + err, "error"); }
+  } catch (err) { log("Request failed: " + err, "error"); showBanner({ status: "ERROR", message: String(err) }); }
   busy($("claimBtn"), false);
 });
 
